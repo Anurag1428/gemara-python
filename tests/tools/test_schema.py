@@ -49,7 +49,7 @@ def test_provenance_digest_matches_the_schema() -> None:
 
 
 def test_schema_has_the_recorded_definition_count() -> None:
-    assert len(SCHEMA["$defs"]) == PROVENANCE["definition_count"] == 93
+    assert len(SCHEMA["$defs"]) == PROVENANCE["definition_count"]
 
 
 def test_every_ref_resolves() -> None:

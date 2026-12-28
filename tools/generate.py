@@ -209,14 +209,167 @@ def ignore_unknown_properties(schema: dict[str, Any]) -> int:
     return reopened
 
 
+def _is_condition(node: Any, properties: set[str]) -> bool:
+    """Whether `node` is only a presence or value condition on known properties."""
+    return (
+        isinstance(node, dict)
+        and bool(node)
+        and node.keys() <= {"properties", "required"}
+        and set(node.get("properties", {})) <= properties
+    )
+
+
+def drop_conditional_requirements(schema: dict[str, Any]) -> int:
+    """Remove "X is required unless Y" conditions that codegen cannot express.
+
+    CUE states these as an `allOf` arm holding only an `anyOf` over properties
+    the object already declares. codegen does not enforce the condition. It
+    splits the object into numbered fragments instead, so `Mapping` becomes
+    `Mapping1`, `Mapping2` and `Mapping3`, renaming a public class for nothing.
+
+    An alternative that introduces a property is a real union and is left alone.
+    Mutates `schema` and returns the number of conditions dropped.
+    """
+    dropped = 0
+
+    def visit(node: Any) -> None:
+        nonlocal dropped
+        if isinstance(node, dict):
+            all_of = node.get("allOf")
+            properties = node.get("properties")
+            if isinstance(all_of, list) and isinstance(properties, dict):
+                known = set(properties)
+                kept = [
+                    arm
+                    for arm in all_of
+                    if not (
+                        isinstance(arm, dict)
+                        and arm.keys() == {"anyOf"}
+                        and all(_is_condition(option, known) for option in arm["anyOf"])
+                    )
+                ]
+                dropped += len(all_of) - len(kept)
+                if kept:
+                    node["allOf"] = kept
+                else:
+                    del node["allOf"]
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for item in node:
+                visit(item)
+
+    visit(schema)
+    return dropped
+
+
+def drop_negated_string_alternatives(schema: dict[str, Any]) -> int:
+    """Remove a string's `anyOf` when an alternative relies on `not`.
+
+    `Digest` says "a well-formed sha256, or any algorithm that is not sha256".
+    Pydantic has no `not`, so codegen emits a union whose second member accepts
+    whatever the first rejects. The union checks nothing beyond the pattern on
+    the string itself, which is kept. Mutates `schema` and returns the number of
+    unions dropped.
+    """
+    dropped = 0
+
+    def visit(node: Any) -> None:
+        nonlocal dropped
+        if isinstance(node, dict):
+            any_of = node.get("anyOf")
+            if (
+                node.get("type") == "string"
+                and "pattern" in node
+                and isinstance(any_of, list)
+                and any(isinstance(option, dict) and "not" in option for option in any_of)
+            ):
+                del node["anyOf"]
+                dropped += 1
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for item in node:
+                visit(item)
+
+    visit(schema)
+    return dropped
+
+
+def _without_descriptions(node: Any) -> Any:
+    if isinstance(node, dict):
+        return {key: _without_descriptions(value) for key, value in node.items() if key != "description"}
+    if isinstance(node, list):
+        return [_without_descriptions(item) for item in node]
+    return node
+
+
+def extract_narrowed_definitions(schema: dict[str, Any]) -> int:
+    """Name an inline copy of a definition that only makes more fields required.
+
+    CUE inlines `#Stakeholders & {assignments!: _}` where Policy uses it, and
+    codegen would name that copy `Stakeholders1`. Emit it as an extension of the
+    shared definition, `PolicyStakeholders`, as `inject_metadata_titles` does for
+    metadata. Mutates `schema` and returns the number of definitions extracted.
+    """
+    definitions = schema["$defs"]
+    shapes = {
+        name: _without_descriptions(definition["properties"])
+        for name, definition in definitions.items()
+        if isinstance(definition, dict) and definition.get("properties")
+    }
+    extracted = 0
+    for owner, definition in list(definitions.items()):
+        if not isinstance(definition, dict):
+            continue
+        for key, node in (definition.get("properties") or {}).items():
+            if not isinstance(node, dict) or not node.get("properties"):
+                continue
+            shape = _without_descriptions(node["properties"])
+            required = set(node.get("required", []))
+            for base in [name for name, candidate in shapes.items() if candidate == shape]:
+                base_required = set(definitions[base].get("required", []))
+                if not base_required < required:
+                    continue
+                name = f"{owner}{base}"
+                if name in definitions:
+                    raise GenerateError(f"cannot name the narrowed {base!r} in {owner!r}: {name!r} exists")
+                narrowed = required - base_required
+                definitions[name] = {
+                    "allOf": [
+                        {"$ref": f"#/$defs/{base}"},
+                        {
+                            "type": "object",
+                            "properties": {k: v for k, v in node["properties"].items() if k in narrowed},
+                            "required": sorted(required),
+                        },
+                    ]
+                }
+                reference = {"$ref": f"#/$defs/{name}"}
+                if "description" in node:
+                    reference["description"] = node["description"]
+                definition["properties"][key] = reference
+                extracted += 1
+                break
+    return extracted
+
+
 def recover_array_allof_element_type(schema: dict[str, Any]) -> int:
     """Preserve an array's item type when codegen cannot merge its `allOf`.
 
-    Collapses array-only `allOf` nodes that have exactly one arm with `items`.
-    Nodes with multiple item definitions are left unchanged to avoid guessing.
+    Collapses array-only `allOf` nodes whose element type is unambiguous: one arm
+    has `items`, or every arm that has `items` names the same `$ref`. Anything
+    else is left unchanged to avoid guessing, including identical inline items
+    (see `test_good_fixture_round_trips` for why assessment logs stay loose).
     Mutates the in-memory schema and returns the number of nodes collapsed.
     """
     collapsed = 0
+    array_keys = {"type", "items", "prefixItems", "minItems", "maxItems", "description"}
+
+    def is_array_arm(arm: Any) -> bool:
+        return isinstance(arm, dict) and (
+            arm.get("type") == "array" or ("type" not in arm and arm.keys() <= array_keys)
+        )
 
     def visit(node: Any) -> None:
         nonlocal collapsed
@@ -224,13 +377,22 @@ def recover_array_allof_element_type(schema: dict[str, Any]) -> int:
             all_of = node.get("allOf")
             if (
                 isinstance(all_of, list)
-                and all_of
-                and all(isinstance(arm, dict) and arm.get("type") == "array" for arm in all_of)
+                and all(is_array_arm(arm) for arm in all_of)
+                and any(arm.get("type") == "array" for arm in all_of)
             ):
                 arms_with_items = [arm for arm in all_of if "items" in arm]
-                if len(arms_with_items) == 1:
-                    winner = arms_with_items[0]
-                    merged = dict(winner)
+                refs = [arm["items"].get("$ref") for arm in arms_with_items]
+                if len(arms_with_items) == 1 or (refs and refs[0] is not None and len(set(refs)) == 1):
+                    merged: dict[str, Any] = {}
+                    for arm in arms_with_items:
+                        merged.update(arm)
+                    merged["type"] = "array"
+                    minimums = [arm["minItems"] for arm in all_of if "minItems" in arm]
+                    if minimums:
+                        merged["minItems"] = max(minimums)
+                    maximums = [arm["maxItems"] for arm in all_of if "maxItems" in arm]
+                    if maximums:
+                        merged["maxItems"] = min(maximums)
                     for key, value in node.items():
                         if key != "allOf" and key not in merged:
                             merged[key] = value
@@ -245,6 +407,21 @@ def recover_array_allof_element_type(schema: dict[str, Any]) -> int:
 
     visit(schema)
     return collapsed
+
+
+def check_model_names(model_names: list[str], definitions: set[str]) -> None:
+    """Reject names codegen invented to get around a collision.
+
+    It appends a number (`Mapping1`) or `Model` (`EvidenceModel`), which renames
+    a public class without failing anything else.
+    """
+    invented = [
+        name
+        for name in model_names
+        if name not in definitions and (name.rstrip("0123456789") != name or name.removesuffix("Model") in definitions)
+    ]
+    if invented:
+        raise GenerateError(f"codegen renamed schema types: {', '.join(sorted(invented))}; add a repair pass")
 
 
 def public_model_names(source: str) -> list[str]:
@@ -388,6 +565,13 @@ def _generate() -> int:
     folded = fold_hidden_definitions(schema)
     print(f"  Folded {folded} hidden definition(s)")
 
+    conditions = drop_conditional_requirements(schema)
+    negations = drop_negated_string_alternatives(schema)
+    print(f"  Dropped {conditions} conditional requirement(s) and {negations} negated alternative(s)")
+
+    narrowed = extract_narrowed_definitions(schema)
+    print(f"  Extracted {narrowed} narrowed definition(s)")
+
     recovered = recover_array_allof_element_type(schema)
     print(f"  Recovered element type for {recovered} array allOf site(s)")
 
@@ -396,6 +580,7 @@ def _generate() -> int:
 
     body = run_codegen(schema)
     model_names = public_model_names(body)
+    check_model_names(model_names, set(schema["$defs"]))
     print(f"  Generated {len(model_names)} models")
 
     PACKAGE_DIR.mkdir(parents=True, exist_ok=True)
